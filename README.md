@@ -13,20 +13,21 @@ Built with modern Swift 6 concurrency, actor isolation, and an interceptor middl
 | Interceptor / Middleware chain | ✅ |
 | Typed Endpoints + Generics | ✅ |
 | Async/Await only | ✅ |
-| Exponential backoff + jitter + `Retry-After` | ✅ |
+| **Real automatic retry loop** (exponential backoff + full jitter + `Retry-After`) | ✅ |
 | Single-flight Token Refresh | ✅ |
 | Configurable Refresh Retry Policy (`.none` / `.once`) | ✅ |
 | **Automatic retry after successful token refresh** | ✅ |
-| **Circuit Breaker** | ✅ |
+| **Circuit Breaker** (with half-open concurrency limit) | ✅ |
 | **Idempotency-Key support** | ✅ |
-| Hybrid Caching (Memory + URLCache) | ✅ |
+| Hybrid Caching (Memory + URLCache) with short-circuit | ✅ |
 | Comprehensive typed errors | ✅ |
-| Configurable environments | ✅ |
-| Logging levels (basic → body) | ✅ |
-| Metrics / Observability hooks | ✅ |
+| Configurable environments + max retry attempts | ✅ |
+| Logging levels with **header redaction** | ✅ |
+| Metrics / Observability hooks (request ID, size, retries) | ✅ |
+| Automatic `X-Request-ID` / `X-Correlation-ID` injection | ✅ |
 | Certificate Pinning ready | ✅ |
 | Zero third-party dependencies | ✅ |
-| Fully testable / mockable | ✅ |
+| Fully testable / mockable (injectable URLSession) | ✅ |
 
 ## Architecture Overview
 
@@ -37,6 +38,8 @@ Built with modern Swift 6 concurrency, actor isolation, and an interceptor middl
 │  │ Interceptors│→ │ URLSession  │→ │ Response Validation │  │
 │  │  (Chain)    │  │             │  │ + Decoding          │  │
 │  └─────────────┘  └─────────────┘  └─────────────────────┘  │
+│                         ↑                                   │
+│                   Retry Loop (owned by client)              │
 └─────────────────────────────────────────────────────────────┘
          ▲
          │
@@ -51,10 +54,10 @@ Built with modern Swift 6 concurrency, actor isolation, and an interceptor middl
 2. **CircuitBreakerInterceptor** – fail fast when a host is unhealthy  
 3. **AuthInterceptor** – inject Bearer token + handle 401 refresh  
 4. **IdempotencyInterceptor** – protect non-safe methods  
-5. **LoggingInterceptor** – structured logs  
-6. **CacheInterceptor** – serve from cache or store  
-7. **RetryInterceptor** – transient failures  
-8. Core request execution
+5. **LoggingInterceptor** – structured logs (Authorization redacted)  
+6. **RetryInterceptor** – records intent + delay  
+7. **CacheInterceptor** – serve from cache or store  
+8. Core request execution (with client-owned retry loop)
 
 ## Quick Start
 
@@ -70,6 +73,8 @@ let config = NetworkConfiguration(
         "Content-Type": "application/json"
     ],
     timeout: 30,
+    maxRetryAttempts: 3,
+    injectRequestID: true,
     interceptors: [
         MetricsInterceptor { metric in
             // Forward to your observability backend
@@ -87,7 +92,7 @@ let config = NetworkConfiguration(
     ]
 )
 
-// 2. Client
+// 2. Client (optionally inject a custom URLSession)
 let client = NetworkClient(configuration: config)
 
 // 3. Define Endpoint (with optional stable idempotency key)
@@ -102,7 +107,7 @@ struct CreatePaymentEndpoint: Endpoint {
     var body: (any Encodable & Sendable)? { ["amount": amount] }
 }
 
-// 4. Execute – token refresh + original request retry is automatic
+// 4. Execute – retries + token refresh + original request retry are automatic
 let payment = try await client.request(
     CreatePaymentEndpoint(amount: 49.99, idempotencyKey: UUID().uuidString)
 )
@@ -116,7 +121,9 @@ Supports optional `idempotencyKey` for payment / ride-request safety.
 
 ### `NetworkClient` (Actor)
 Single source of truth. All mutable state is isolated. Safe under Swift 6.  
-**Automatically re-executes the original request once after a successful token refresh.**
+**Owns the retry loop** (exponential backoff + full jitter + `Retry-After`).  
+**Automatically re-executes the original request once after a successful token refresh.**  
+Automatically injects `X-Request-ID` / `X-Correlation-ID`.
 
 ### AuthInterceptor & RefreshRetryPolicy
 
@@ -136,7 +143,7 @@ Tracks consecutive failures per host:
 
 - **Closed** → normal traffic
 - **Open** → fail fast for `recoveryTimeout`
-- **Half-open** → allow limited probes, then close or re-open
+- **Half-open** → allow limited concurrent probes (`halfOpenMaxCalls`), then close or re-open
 
 Throws `NetworkError.circuitOpen(host:retryAfter:)` while open.
 
@@ -164,12 +171,13 @@ enum NetworkError: Error, Sendable {
 ## Production Recommendations
 
 - Always inject a real `URLSession` configuration with proper `URLCache`, `waitsForConnectivity`, and timeout values.
-- Use background `URLSession` only for large downloads / uploads.
+- Use background `URLSession` only for large downloads / uploads (inject via `NetworkClient(configuration:session:)`).
 - Prefer `async let` / `TaskGroup` for parallel independent requests.
 - Keep interceptors pure and side-effect free where possible.
 - Add certificate pinning in security-sensitive apps via custom `URLSessionDelegate`.
 - Instrument with your observability stack (Datadog, New Relic, Firebase Performance, custom) via `MetricsInterceptor`.
 - For payment / ride apps always supply a stable `idempotencyKey` on the Endpoint.
+- `Authorization`, `Cookie`, and similar headers are automatically redacted in logs.
 
 ## Installation
 

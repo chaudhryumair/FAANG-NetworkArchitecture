@@ -86,11 +86,12 @@ public enum NetworkFactory {
     /// Production-ready client with the full robustness stack.
     ///
     /// Recommended interceptor order:
-    /// Metrics → CircuitBreaker → Auth → Idempotency → Logging → Retry → Cache
+    /// Metrics → ConcurrencyLimiter → CircuitBreaker → Auth → Idempotency → Logging → Retry → Cache
     public static func makeProductionClient(
         baseURL: URL,
         tokenProvider: @escaping TokenProvider,
-        refreshHandler: (@Sendable () async throws -> String)? = nil
+        refreshHandler: (@Sendable () async throws -> String)? = nil,
+        certificatePins: [String: [String]]? = nil
     ) -> NetworkClient {
 
         let config = NetworkConfiguration(
@@ -100,44 +101,58 @@ public enum NetworkFactory {
             maxRetryAttempts: 3,
             injectRequestID: true,
             interceptors: [
-                // 1. Metrics – start timer / correlate request ID
+                // 1. Metrics
                 MetricsInterceptor { metric in
-                    // Forward to your observability backend (Datadog, New Relic, etc.)
                     print("[Metrics] \(metric.method) \(metric.path) → \(metric.statusCode ?? -1) (\(Int(metric.durationMs))ms) retries=\(metric.retryCount)")
                 },
 
-                // 2. Circuit Breaker – fail fast when a host is unhealthy
+                // 2. Concurrency limiter – protect device & backend
+                ConcurrencyLimiterInterceptor(maxConcurrentPerHost: 6, maxConcurrentGlobal: 24),
+
+                // 3. Circuit Breaker
                 CircuitBreakerInterceptor(
                     failureThreshold: 5,
                     recoveryTimeout: 30,
                     halfOpenMaxCalls: 1
                 ),
 
-                // 3. Auth – single-flight token refresh + optional retry policy
+                // 4. Auth – single-flight token refresh
                 AuthInterceptor(
                     tokenProvider: tokenProvider,
                     refreshHandler: refreshHandler,
-                    refreshRetryPolicy: .once          // retry refresh once on failure
+                    refreshRetryPolicy: .once
                 ),
 
-                // 4. Idempotency – protect POST/PUT/PATCH/DELETE
+                // 5. Idempotency
                 IdempotencyInterceptor(),
 
-                // 5. Logging (headers redacted by default)
+                // 6. Logging (headers redacted)
                 LoggingInterceptor(level: .headers),
 
-                // 6. Retry – records intent + delay (client owns the loop)
+                // 7. Retry
                 RetryInterceptor(maxAttempts: 3),
 
-                // 7. Cache – hybrid memory + URLCache
+                // 8. Cache
                 CacheInterceptor(policy: .returnCacheDataElseLoad)
             ]
         )
 
+        // Optional certificate pinning
+        if let pins = certificatePins, !pins.isEmpty {
+            let pinner = CertificatePinner(pins: pins)
+            let delegate = PinningURLSessionDelegate(pinner: pinner)
+            let session = URLSession(
+                configuration: config.urlSessionConfiguration,
+                delegate: delegate,
+                delegateQueue: nil
+            )
+            return NetworkClient(configuration: config, session: session)
+        }
+
         return NetworkClient(configuration: config)
     }
 
-    /// Lightweight client for development / previews (less aggressive).
+    /// Lightweight client for development / previews.
     public static func makeDevelopmentClient(
         baseURL: URL,
         tokenProvider: @escaping TokenProvider
@@ -168,7 +183,13 @@ public enum NetworkFactory {
 let client = NetworkFactory.makeProductionClient(
     baseURL: URL(string: "https://api.example.com")!,
     tokenProvider: { await TokenStore.shared.accessToken },
-    refreshHandler: { try await TokenStore.shared.refresh() }
+    refreshHandler: { try await TokenStore.shared.refresh() },
+    certificatePins: [
+        "api.example.com": [
+            "PRIMARY_SPKI_BASE64_HASH",
+            "BACKUP_SPKI_BASE64_HASH"
+        ]
+    ]
 )
 
 // 2. Simple GET
@@ -182,19 +203,35 @@ let newUser = try await client.request(
     CreateUserEndpoint(name: "Umair", email: "umair@example.com")
 )
 
-// 5. Payment with stable Idempotency-Key (critical for money movement)
-let paymentKey = UUID().uuidString   // store this if you need to retry later
+// 5. Payment with stable Idempotency-Key
+let paymentKey = UUID().uuidString
 let payment = try await client.request(
     CreatePaymentEndpoint(amount: 49.99, idempotencyKey: paymentKey)
 )
 
+// 6. Upload with progress
+let progress = ProgressStream()
+Task {
+    for await update in progress.stream {
+        print("Upload progress: \(Int(update.fractionCompleted * 100))%")
+    }
+}
+let result = try await client.upload(
+    CreatePaymentEndpoint(amount: 10),
+    data: someLargeData,
+    progress: progress
+)
+
+// 7. Download to file
+let (fileURL, _) = try await client.downloadFile(for: someURLRequest)
+
 // Notes:
 // - Token refresh is single-flight and automatically retries the original request once.
-// - Circuit breaker protects against cascading failures (with proper half-open limits).
-// - Idempotency-Key is injected automatically for unsafe methods (or use the explicit one).
+// - Circuit breaker + concurrency limiter protect against cascading failures and overload.
+// - Idempotency-Key is injected automatically for unsafe methods.
 // - X-Request-ID / X-Correlation-ID are injected automatically.
 // - Authorization headers are redacted in logs.
-// - Retries use exponential backoff + full jitter and honor Retry-After.
+// - Certificate pinning is optional and production-ready (SPKI).
 
 */
 

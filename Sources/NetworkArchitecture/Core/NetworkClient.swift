@@ -2,21 +2,12 @@ import Foundation
 
 /// Actor-isolated networking client — the single source of truth.
 /// Fully Swift 6 strict-concurrency safe.
-///
-/// Responsibilities:
-/// - Builds typed requests from Endpoints
-/// - Runs the interceptor chain (prepare → execute → process)
-/// - Owns the automatic retry loop (transient failures + auth refresh)
-/// - Propagates cancellation and request correlation IDs
-/// - Supports upload / download with progress reporting
 public actor NetworkClient {
 
     private let configuration: NetworkConfiguration
     private let session: URLSession
     private let interceptors: [any Interceptor]
 
-    /// Creates a client. Optionally inject a pre-configured `URLSession`
-    /// (useful for background sessions, certificate pinning, or unit tests).
     public init(
         configuration: NetworkConfiguration,
         session: URLSession? = nil
@@ -28,17 +19,14 @@ public actor NetworkClient {
 
     // MARK: - Public API – Typed Requests
 
-    /// Performs a typed request with automatic retries and auth-refresh handling.
     public func request<E: Endpoint>(_ endpoint: E) async throws -> E.Response {
         try await performWithRetry(endpoint)
     }
 
-    /// Fire-and-forget style request when you don't need the decoded body.
     public func requestVoid<E: Endpoint>(_ endpoint: E) async throws where E.Response == EmptyResponse {
         _ = try await request(endpoint)
     }
 
-    /// Raw data request (useful for non-JSON payloads).
     public func requestData(for urlRequest: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let context = RequestContext(request: urlRequest)
         injectRequestIDIfNeeded(into: context)
@@ -65,12 +53,6 @@ public actor NetworkClient {
 
     // MARK: - Upload
 
-    /// Uploads data (or a file) and returns the decoded response.
-    ///
-    /// - Parameters:
-    ///   - endpoint: Typed endpoint describing the upload.
-    ///   - data: Body data to upload. If `nil`, the endpoint's `body` is used.
-    ///   - progress: Optional progress stream that receives incremental updates.
     public func upload<E: Endpoint>(
         _ endpoint: E,
         data: Data? = nil,
@@ -79,9 +61,11 @@ public actor NetworkClient {
 
         var urlRequest = try buildURLRequest(for: endpoint)
 
-        // Prefer explicit data; fall back to encoded endpoint body
         if let data {
             urlRequest.httpBody = data
+            if urlRequest.value(forHTTPHeaderField: "Content-Type") == nil {
+                urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            }
         }
 
         let context = RequestContext(request: urlRequest)
@@ -96,10 +80,8 @@ public actor NetworkClient {
         let bodyData = context.request.httpBody ?? Data()
         let totalBytes = Int64(bodyData.count)
 
-        // Use upload(for:from:) so URLSession can report progress via the task
         let (responseData, response) = try await session.upload(for: context.request, from: bodyData)
 
-        // Emit final progress
         progress?.yield(TransferProgress(completedBytes: totalBytes, totalBytes: totalBytes))
         progress?.finish()
 
@@ -125,7 +107,6 @@ public actor NetworkClient {
         return try decode(data: responseData, as: E.Response.self)
     }
 
-    /// Uploads a file from disk (more memory-efficient for large payloads).
     public func uploadFile<E: Endpoint>(
         _ endpoint: E,
         fileURL: URL,
@@ -133,7 +114,6 @@ public actor NetworkClient {
     ) async throws -> E.Response {
 
         var urlRequest = try buildURLRequest(for: endpoint)
-        // Body is provided by the file; clear any encoded body
         urlRequest.httpBody = nil
 
         let context = RequestContext(request: urlRequest)
@@ -147,7 +127,6 @@ public actor NetworkClient {
 
         let (responseData, response) = try await session.upload(for: context.request, fromFile: fileURL)
 
-        // Best-effort final progress (URLSession does not give us byte counts easily here)
         if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
            let size = attrs[.size] as? Int64 {
             progress?.yield(TransferProgress(completedBytes: size, totalBytes: size))
@@ -178,7 +157,6 @@ public actor NetworkClient {
 
     // MARK: - Download
 
-    /// Downloads the response body as `Data` with optional progress.
     public func downloadData(
         for urlRequest: URLRequest,
         progress: ProgressStream? = nil
@@ -193,7 +171,6 @@ public actor NetworkClient {
 
         try Task.checkCancellation()
 
-        // Use bytes(for:) for incremental progress when possible
         let (asyncBytes, response) = try await session.bytes(for: context.request)
 
         guard let http = response as? HTTPURLResponse else {
@@ -209,7 +186,6 @@ public actor NetworkClient {
             buffer.append(byte)
             received += 1
 
-            // Yield progress every ~8 KB to avoid excessive overhead
             if received % 8192 == 0 || (expectedLength != nil && received == expectedLength) {
                 progress?.yield(TransferProgress(completedBytes: received, totalBytes: expectedLength))
             }
@@ -232,8 +208,6 @@ public actor NetworkClient {
         return (buffer, http)
     }
 
-    /// Downloads to a temporary file URL (better for large files).
-    /// Caller is responsible for moving / deleting the file.
     public func downloadFile(
         for urlRequest: URLRequest,
         progress: ProgressStream? = nil
@@ -254,7 +228,6 @@ public actor NetworkClient {
             throw NetworkError.invalidResponse
         }
 
-        // Best-effort progress
         if let attrs = try? FileManager.default.attributesOfItem(atPath: tempURL.path),
            let size = attrs[.size] as? Int64 {
             progress?.yield(TransferProgress(completedBytes: size, totalBytes: size))
@@ -315,23 +288,23 @@ public actor NetworkClient {
         let context = RequestContext(request: urlRequest)
         context.retryCount = attempt
 
+        // Propagate endpoint-level flags so interceptors can respect them
+        context.metadata["requiresAuthentication"] = endpoint.requiresAuthentication
+
         if let key = endpoint.idempotencyKey {
             context.metadata["idempotencyKey"] = key
         }
 
         injectRequestIDIfNeeded(into: context)
 
-        // 1. Prepare interceptors
         for interceptor in interceptors {
             try await interceptor.prepare(context)
         }
 
-        // Short-circuit on memory cache hit
         if let data = context.data, context.response != nil {
             return try decode(data: data, as: E.Response.self)
         }
 
-        // 2. Execute
         try Task.checkCancellation()
 
         do {
@@ -351,17 +324,14 @@ public actor NetworkClient {
             throw NetworkError.unknown(error)
         }
 
-        // 3. Process interceptors
         for interceptor in interceptors.reversed() {
             try await interceptor.process(context)
         }
 
-        // 4. Transparent retry after successful token refresh
         if !isAuthRetry, context.authRefreshed {
             return try await performSingleAttempt(endpoint, isAuthRetry: true, attempt: attempt)
         }
 
-        // 5. Validate status
         guard let httpResponse = context.httpResponse else {
             throw NetworkError.invalidResponse
         }
@@ -377,7 +347,6 @@ public actor NetworkClient {
             throw mapped
         }
 
-        // 6. Decode
         let data = context.data ?? Data()
 
         if E.Response.self == EmptyResponse.self, data.isEmpty {
@@ -390,16 +359,29 @@ public actor NetworkClient {
     // MARK: - Helpers
 
     private func buildURLRequest<E: Endpoint>(for endpoint: E) throws -> URLRequest {
-        var components = URLComponents(
-            url: configuration.baseURL.appendingPathComponent(endpoint.path),
-            resolvingAgainstBaseURL: false
-        )
+        // Version-aware, slash-safe path
+        let resolvedPath = endpoint.resolvedPath(apiVersion: configuration.apiVersion)
 
-        if let queryItems = endpoint.queryItems, !queryItems.isEmpty {
-            components?.queryItems = queryItems
+        guard var components = URLComponents(
+            url: configuration.baseURL,
+            resolvingAgainstBaseURL: false
+        ) else {
+            throw NetworkError.invalidURL
         }
 
-        guard let url = components?.url else {
+        // Safely append path
+        let basePath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let fullPath = [basePath, resolvedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))]
+            .filter { !$0.isEmpty }
+            .joined(separator: "/")
+
+        components.path = "/" + fullPath
+
+        if let queryItems = endpoint.queryItems, !queryItems.isEmpty {
+            components.queryItems = queryItems
+        }
+
+        guard let url = components.url else {
             throw NetworkError.invalidURL
         }
 
@@ -407,9 +389,12 @@ public actor NetworkClient {
         request.httpMethod = endpoint.method.rawValue
         request.timeoutInterval = configuration.timeout
 
+        // Default headers
         for (key, value) in configuration.defaultHeaders {
             request.setValue(value, forHTTPHeaderField: key)
         }
+
+        // Endpoint-specific headers override
         for (key, value) in endpoint.headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
@@ -422,9 +407,14 @@ public actor NetworkClient {
             request.cachePolicy = cachePolicy
         }
 
+        // Body + Content-Type only when present
         if let body = endpoint.body {
             do {
                 request.httpBody = try configuration.encoder.encode(body)
+                // Only set Content-Type if the caller did not already provide one
+                if request.value(forHTTPHeaderField: "Content-Type") == nil {
+                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                }
             } catch {
                 throw NetworkError.encoding(error)
             }
@@ -439,11 +429,11 @@ public actor NetworkClient {
         let id = context.requestID ?? UUID().uuidString
         context.requestID = id
 
-        if context.request.value(forHTTPHeaderField: "X-Request-ID") == nil {
-            context.request.setValue(id, forHTTPHeaderField: "X-Request-ID")
+        if context.request.value(forHTTPHeaderField: configuration.requestIDHeader) == nil {
+            context.request.setValue(id, forHTTPHeaderField: configuration.requestIDHeader)
         }
-        if context.request.value(forHTTPHeaderField: "X-Correlation-ID") == nil {
-            context.request.setValue(id, forHTTPHeaderField: "X-Correlation-ID")
+        if context.request.value(forHTTPHeaderField: configuration.correlationIDHeader) == nil {
+            context.request.setValue(id, forHTTPHeaderField: configuration.correlationIDHeader)
         }
     }
 
@@ -483,12 +473,8 @@ public actor NetworkClient {
         guard let header = response.value(forHTTPHeaderField: "Retry-After") else {
             return nil
         }
-        if let seconds = TimeInterval(header) {
-            return seconds
-        }
-        return nil
+        return TimeInterval(header)
     }
 }
 
-/// Empty response type for endpoints that return no body (204, etc.).
 public struct EmptyResponse: Decodable, Sendable {}

@@ -7,6 +7,7 @@ public enum NetworkEnvironment: String, Sendable, CaseIterable {
 }
 
 public struct NetworkConfiguration: Sendable {
+
     public let baseURL: URL
     public let environment: NetworkEnvironment
     public let defaultHeaders: [String: String]
@@ -16,7 +17,13 @@ public struct NetworkConfiguration: Sendable {
     public let decoder: JSONDecoder
     public let encoder: JSONEncoder
     public let urlSessionConfiguration: URLSessionConfiguration
-    
+
+    /// Maximum number of automatic retries driven by the client (in addition to auth refresh).
+    public let maxRetryAttempts: Int
+
+    /// Whether the client should automatically inject `X-Request-ID` / `X-Correlation-ID`.
+    public let injectRequestID: Bool
+
     public init(
         baseURL: URL,
         environment: NetworkEnvironment = .production,
@@ -29,7 +36,9 @@ public struct NetworkConfiguration: Sendable {
         interceptors: [any Interceptor] = [],
         decoder: JSONDecoder = .networkDefault,
         encoder: JSONEncoder = .networkDefault,
-        urlSessionConfiguration: URLSessionConfiguration? = nil
+        urlSessionConfiguration: URLSessionConfiguration? = nil,
+        maxRetryAttempts: Int = 3,
+        injectRequestID: Bool = true
     ) {
         self.baseURL = baseURL
         self.environment = environment
@@ -39,21 +48,26 @@ public struct NetworkConfiguration: Sendable {
         self.interceptors = interceptors
         self.decoder = decoder
         self.encoder = encoder
-        
+        self.maxRetryAttempts = max(0, maxRetryAttempts)
+        self.injectRequestID = injectRequestID
+
         let config = urlSessionConfiguration ?? .default
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout * 2
         config.waitsForConnectivity = waitsForConnectivity
         config.httpMaximumConnectionsPerHost = 8
         config.requestCachePolicy = .useProtocolCachePolicy
-        
+        config.httpShouldUsePipelining = true
+
         // Reasonable default cache sizes used by high-scale apps
-        config.urlCache = URLCache(
-            memoryCapacity: 20 * 1024 * 1024,   // 20 MB
-            diskCapacity: 100 * 1024 * 1024,    // 100 MB
-            diskPath: "NetworkArchitectureCache"
-        )
-        
+        if config.urlCache == nil {
+            config.urlCache = URLCache(
+                memoryCapacity: 20 * 1024 * 1024,   // 20 MB
+                diskCapacity: 100 * 1024 * 1024,    // 100 MB
+                diskPath: "NetworkArchitectureCache"
+            )
+        }
+
         self.urlSessionConfiguration = config
     }
 }

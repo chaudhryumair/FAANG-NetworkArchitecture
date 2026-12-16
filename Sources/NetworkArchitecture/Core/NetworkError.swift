@@ -1,7 +1,8 @@
 import Foundation
 
 /// Comprehensive typed error taxonomy used by top-tier production apps.
-public enum NetworkError: Error, Sendable, LocalizedError {
+public enum NetworkError: Error, Sendable, LocalizedError, Equatable {
+
     case invalidURL
     case invalidRequest
     case invalidResponse
@@ -21,7 +22,7 @@ public enum NetworkError: Error, Sendable, LocalizedError {
     case certificatePinningFailed
     case circuitOpen(host: String, retryAfter: TimeInterval)
     case unknown(Error)
-    
+
     public var errorDescription: String? {
         switch self {
         case .invalidURL:
@@ -67,14 +68,16 @@ public enum NetworkError: Error, Sendable, LocalizedError {
             return "Unknown error: \(error.localizedDescription)"
         }
     }
-    
+
     /// Whether the error is potentially recoverable with a retry.
     public var isRetryable: Bool {
         switch self {
         case .transport(let urlError):
             switch urlError.code {
             case .timedOut, .networkConnectionLost, .notConnectedToInternet,
-                 .cannotConnectToHost, .dnsLookupFailed, .resourceUnavailable:
+                 .cannotConnectToHost, .dnsLookupFailed, .resourceUnavailable,
+                 .cannotFindHost, .internationalRoamingOff, .callIsActive,
+                 .dataNotAllowed:
                 return true
             default:
                 return false
@@ -89,16 +92,49 @@ public enum NetworkError: Error, Sendable, LocalizedError {
             return false
         }
     }
-    
+
     public static func map(statusCode: Int, data: Data?) -> NetworkError {
         switch statusCode {
         case 401: return .unauthorized
         case 403: return .forbidden
         case 404: return .notFound
         case 409: return .conflict
-        case 429: return .tooManyRequests(retryAfter: nil)
+        case 429:
+            // Caller can enrich with Retry-After later
+            return .tooManyRequests(retryAfter: nil)
         case 500...599: return .serverError(statusCode: statusCode)
         default: return .httpError(statusCode: statusCode, data: data)
+        }
+    }
+
+    // MARK: - Equatable (best-effort for associated values)
+
+    public static func == (lhs: NetworkError, rhs: NetworkError) -> Bool {
+        switch (lhs, rhs) {
+        case (.invalidURL, .invalidURL),
+             (.invalidRequest, .invalidRequest),
+             (.invalidResponse, .invalidResponse),
+             (.cancelled, .cancelled),
+             (.unauthorized, .unauthorized),
+             (.forbidden, .forbidden),
+             (.notFound, .notFound),
+             (.conflict, .conflict),
+             (.noConnectivity, .noConnectivity),
+             (.timeout, .timeout),
+             (.certificatePinningFailed, .certificatePinningFailed):
+            return true
+        case (.httpError(let c1, _), .httpError(let c2, _)):
+            return c1 == c2
+        case (.serverError(let c1), .serverError(let c2)):
+            return c1 == c2
+        case (.tooManyRequests(let r1), .tooManyRequests(let r2)):
+            return r1 == r2
+        case (.circuitOpen(let h1, let t1), .circuitOpen(let h2, let t2)):
+            return h1 == h2 && abs(t1 - t2) < 0.001
+        case (.transport(let e1), .transport(let e2)):
+            return e1.code == e2.code
+        default:
+            return false
         }
     }
 }
